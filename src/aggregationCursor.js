@@ -1,20 +1,17 @@
 'use strict';
 
 /**
- * aggregationCursor.js
+ * src/aggregationCursor.js
  *
- * CachedAggregationCursor wraps the driver's AggregationCursor and intercepts
- * toArray() so results can be served from (or stored into) the cache.
+ * CachedAggregationCursor wraps MongoDB's AggregationCursor.
  *
- * Pipelines containing write stages ($out or $merge) are executed against
- * MongoDB and then evict both the source and target collections.
+ * Pipelines containing write stages ($out or $merge) are executed against MongoDB
+ * and immediately evict both the source and target collections.
  *
- * Read-only pipelines check the cache first, running the aggregation on MongoDB
- * only on miss.
+ * Read-only pipelines are intercepted at .toArray() and served from cache.
  */
 
-const { buildKey } = require('./keys');
-const { deepClone } = require('./clone');
+const { executeCachedRead } = require('./reader');
 const { evictOnWrite } = require('./invalidation/write');
 
 class CachedAggregationCursor {
@@ -23,8 +20,8 @@ class CachedAggregationCursor {
    * @param {AggregationCursor} params.realCursor
    * @param {Array}             params.pipeline
    * @param {object}            params.options
-   * @param {CacheEngine}       params.engine
-   * @param {string}            params.collKey   - "<db>.<collection>"
+   * @param {object}            params.engine
+   * @param {string}            params.collKey
    * @param {string}            params.dbName
    * @param {string}            params.collName
    * @param {string|null}       params.scope
@@ -95,61 +92,27 @@ class CachedAggregationCursor {
   // ── materialization ───────────────────────────────────────────────────────
 
   async toArray() {
-    const { store, inflight, generations, config, metrics } = this._engine;
-    const opts = this._callOptions;
-
-    // Write stages ($out / $merge) always run on MongoDB and then evict
     if (this._isWrite) {
       const result = await this._realCursor.toArray();
       this._evictAll();
       return result;
     }
 
-    const bypass = opts.cache === false;
-    if (bypass || !config.enabled || opts.session) {
-      if (metrics && bypass) metrics.bypass();
-      return this._realCursor.toArray();
-    }
-
-    const { key } = buildKey({
-      db: this._dbName,
-      collection: this._collName,
-      op: 'aggregate',
-      filter: this._pipeline,
-      options: this._options,
-      scope: this._scope,
+    return executeCachedRead({
+      engine: this._engine,
+      collKey: this._collKey,
+      collName: this._collName,
+      keyParams: {
+        db: this._dbName,
+        collection: this._collName,
+        op: 'aggregate',
+        filter: this._pipeline,
+        options: this._options,
+        scope: this._scope,
+      },
+      callOptions: this._callOptions,
+      driverCall: () => this._realCursor.toArray(),
     });
-
-    const ttlMs = opts.cacheTtlMs ?? config.defaultTtlMs;
-    const shouldClone = opts.clone !== false && config.clone !== false;
-
-    const timer = metrics ? metrics.startTimer() : null;
-    const cached = store.get(key);
-    if (cached) {
-      if (metrics) {
-        metrics.hit(this._collName);
-        timer.end('hit');
-      }
-      return shouldClone ? deepClone(cached.value) : cached.value;
-    }
-
-    if (metrics) metrics.miss(this._collName);
-
-    const genBefore = generations.get(this._collKey);
-
-    const result = await inflight.dedupe(key, () => this._realCursor.toArray(), metrics);
-
-    if (timer) timer.end('miss');
-
-    const genAfter = generations.get(this._collKey);
-    if (genBefore === genAfter) {
-      store.set(key, shouldClone ? deepClone(result) : result, {
-        ttlMs,
-        collection: this._collKey,
-      });
-    }
-
-    return shouldClone ? deepClone(result) : result;
   }
 
   // ── streaming ─────────────────────────────────────────────────────────────
@@ -160,7 +123,7 @@ class CachedAggregationCursor {
     return result;
   }
 
-  async hasNext() {
+  hasNext() {
     return this._realCursor.hasNext();
   }
 
@@ -183,7 +146,8 @@ class CachedAggregationCursor {
   _evictAll() {
     const { store, generations, metrics } = this._engine;
     evictOnWrite(store, generations, this._collKey, metrics);
-    for (const t of this._targets) {
+    for (let i = 0; i < this._targets.length; i++) {
+      const t = this._targets[i];
       const targetDb = t.db || this._dbName;
       const targetKey = `${targetDb}.${t.coll}`;
       evictOnWrite(store, generations, targetKey, metrics);
@@ -192,8 +156,7 @@ class CachedAggregationCursor {
 }
 
 /**
- * Inspects an aggregation pipeline for write stages ($out / $merge) and
- * identifies any target collections.
+ * Inspects pipeline for write stages ($out / $merge) and extracts target collections.
  *
  * @param {Array} pipeline
  * @returns {{ isWrite: boolean, targets: Array<{ db?: string, coll: string }> }}
@@ -203,8 +166,10 @@ function inspectPipeline(pipeline) {
   const targets = [];
   let isWrite = false;
 
-  for (const stage of pipeline) {
+  for (let i = 0; i < pipeline.length; i++) {
+    const stage = pipeline[i];
     if (!stage || typeof stage !== 'object') continue;
+
     if ('$out' in stage) {
       isWrite = true;
       const val = stage.$out;

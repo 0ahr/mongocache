@@ -1,24 +1,15 @@
 'use strict';
 
 /**
- * engine/generations.js
+ * src/engine/generations.js
  *
- * Per-collection generation counters.
+ * Per-collection generation counters for race protection.
  *
- * A "generation" is a monotonically increasing integer for each collection.
- * It is incremented every time a write (or schema-mutating operation) evicts
- * that collection's cache entries.
- *
- * A read records the generation when it starts its database query. When the
- * query finishes it checks whether the generation is still the same. If a
- * write happened during the query, the generation will have changed, and the
- * stale result is discarded rather than stored.
- *
- * This prevents the classic read-write race:
- *   1. Reader queries DB, gets old value.
- *   2. Writer updates DB, evicts cache.
- *   3. Reader tries to cache old value.
- *   → generation mismatch → old value is dropped.
+ * Prevents write-during-read race conditions:
+ *   1. Reader records generation G before querying MongoDB.
+ *   2. If a write intervenes, the generation is incremented to G + 1 and the cache is evicted.
+ *   3. When the read completes, it verifies that the generation is still G.
+ *   4. If a write intervened, the stale read result is discarded.
  */
 
 class Generations {
@@ -28,8 +19,7 @@ class Generations {
   }
 
   /**
-   * Returns the current generation for a collection.
-   * Returns 0 for collections that have never been written.
+   * Returns current generation number for a collection (defaults to 0).
    *
    * @param {string} key - "<db>.<collection>"
    * @returns {number}
@@ -39,7 +29,7 @@ class Generations {
   }
 
   /**
-   * Increments the generation for a collection and returns the new value.
+   * Increments generation for a collection and returns the new value.
    *
    * @param {string} key - "<db>.<collection>"
    * @returns {number}
@@ -51,7 +41,21 @@ class Generations {
   }
 
   /**
-   * Resets the generation counter for a collection (used in tests).
+   * Increments generations for all collections belonging to a database.
+   *
+   * @param {string} dbName
+   */
+  incrementDatabase(dbName) {
+    const prefix = `${dbName}.`;
+    for (const key of Array.from(this._gen.keys())) {
+      if (key.startsWith(prefix)) {
+        this.increment(key);
+      }
+    }
+  }
+
+  /**
+   * Resets generation for a specific collection key.
    *
    * @param {string} key
    */
@@ -60,7 +64,7 @@ class Generations {
   }
 
   /**
-   * Resets all counters.
+   * Clears all generation counters.
    */
   clear() {
     this._gen.clear();

@@ -1,34 +1,16 @@
 'use strict';
 
 /**
- * invalidation/changeStream.js
+ * src/invalidation/changeStream.js
  *
- * Optional change-stream–based invalidation for multi-writer scenarios.
+ * Change-stream invalidation for multi-process / multi-writer deployments.
  *
- * When enabled (`MONGOCACHE_CHANGE_STREAMS=true`), mongocache opens a change
- * stream on the MongoDB database and evicts the affected collection cache
- * whenever an insert/update/replace/delete/drop/rename event arrives.
- *
- * Requirements:
- *   - Requires a replica set (or Atlas).  A single-node replica set works for
- *     development: `mongod --replSet rs0`.
- *   - Events arrive with a millisecond-to-second delay.  There is a brief
- *     window where stale cached data may be served.
- *
- * Resume tokens:
- *   The last resume token is kept in memory.  If the stream drops it
- *   reconnects and evicts everything for the database to be safe.
- *
- * Usage:
- *   const cs = new ChangeStreamInvalidator({ db, store, generations, metrics });
- *   await cs.start();
- *   // …
- *   await cs.stop();
+ * Listens to MongoDB oplog changes for the database and evicts affected collection
+ * entries when external writes occur.
  */
 
 const { evictOnWrite } = require('./write');
 
-/** Change-stream event operation types that mutate data. */
 const MUTATING_OPS = new Set([
   'insert',
   'update',
@@ -43,11 +25,11 @@ const MUTATING_OPS = new Set([
 class ChangeStreamInvalidator {
   /**
    * @param {object} opts
-   * @param {Db}          opts.db          - driver Db instance (the real one)
+   * @param {Db}          opts.db
    * @param {Store}       opts.store
    * @param {Generations} opts.generations
    * @param {Metrics|null} opts.metrics
-   * @param {string}      opts.dbName      - database name for keying
+   * @param {string}      opts.dbName
    */
   constructor({ db, store, generations, metrics, dbName }) {
     this._db = db;
@@ -57,24 +39,24 @@ class ChangeStreamInvalidator {
     this._dbName = dbName;
     this._stream = null;
     this._resumeToken = null;
+    this._reconnectTimer = null;
     this._running = false;
   }
 
-  /**
-   * Opens the change stream and begins listening.
-   * Safe to call multiple times (idempotent).
-   */
   async start() {
     if (this._running) return;
     this._running = true;
     await this._open();
   }
 
-  /**
-   * Closes the change stream.
-   */
   async stop() {
     this._running = false;
+
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+
     if (this._stream) {
       try {
         await this._stream.close();
@@ -88,9 +70,7 @@ class ChangeStreamInvalidator {
   // ── private ───────────────────────────────────────────────────────────────
 
   async _open() {
-    const options = this._resumeToken
-      ? { resumeAfter: this._resumeToken }
-      : {};
+    const options = this._resumeToken ? { resumeAfter: this._resumeToken } : {};
 
     try {
       this._stream = this._db.watch([], options);
@@ -102,39 +82,49 @@ class ChangeStreamInvalidator {
   }
 
   _handleEvent(event) {
-    if (event._id) this._resumeToken = event._id;
+    if (event._id) {
+      this._resumeToken = event._id;
+    }
 
     if (!MUTATING_OPS.has(event.operationType)) return;
 
     if (event.operationType === 'dropDatabase' || event.operationType === 'invalidate') {
-      // Evict everything we have for this database
-      this._store.clear();
-      this._generations.clear();
+      this._store.evictDatabase(this._dbName, 'write');
+      if (this._generations && typeof this._generations.incrementDatabase === 'function') {
+        this._generations.incrementDatabase(this._dbName);
+      }
       return;
     }
 
     const ns = event.ns;
-    if (!ns) return;
+    if (!ns || !ns.coll) return;
 
     const collectionKey = `${ns.db}.${ns.coll}`;
     evictOnWrite(this._store, this._generations, collectionKey, this._metrics);
   }
 
   _handleError(err) {
-    // Log minimally (no document content to avoid leaking PII)
     console.error('[mongocache] change stream error:', err && err.message);
 
     if (!this._running) return;
 
-    // Evict everything on reconnect to be safe
+    // Evict this database on reconnect to guarantee consistency
     this._resumeToken = null;
-    this._store.clear();
-    this._generations.clear();
+    this._store.evictDatabase(this._dbName, 'write');
+    if (this._generations && typeof this._generations.incrementDatabase === 'function') {
+      this._generations.incrementDatabase(this._dbName);
+    }
 
-    // Reconnect with exponential backoff
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+    }
+
     const delay = 2_000;
-    setTimeout(() => {
-      if (this._running) this._open().catch(() => {});
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._running) {
+        this._open().catch(() => {});
+      }
     }, delay);
   }
 }

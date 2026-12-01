@@ -1,34 +1,18 @@
 'use strict';
 
 /**
- * router.js
+ * src/router.js
  *
- * Method classification tables. Each Collection method belongs to exactly one
- * of these categories:
- *
- *   CACHEABLE_READ   – check cache first; query DB on miss; store result
- *   WRITE            – go to DB; on success evict the collection cache
- *   PASSTHROUGH      – forward to driver, no caching, no eviction
- *   SCHEMA_MUTATING  – forward to driver; evict collection cache on success
- *   SCHEMA_READ      – forward to driver; no eviction (read-only index ops)
- *
- * Any method not in these tables is a PASSTHROUGH by default (safe default).
+ * Operation classification reference tables.
  */
 
-/** Operations that may be served from the cache. */
 const CACHEABLE_READS = new Set([
   'findOne',
   'countDocuments',
   'estimatedDocumentCount',
   'distinct',
-  // 'find' is special: handled via cursor wrapping, not here
-  // 'aggregate' is classified dynamically based on pipeline content
 ]);
 
-/**
- * Write operations that evict the collection cache on success.
- * Note: aggregate with $out/$merge is handled dynamically.
- */
 const WRITES = new Set([
   'insertOne',
   'insertMany',
@@ -43,7 +27,6 @@ const WRITES = new Set([
   'bulkWrite',
 ]);
 
-/** Index/schema mutations that evict the collection cache on success. */
 const SCHEMA_MUTATING = new Set([
   'createIndex',
   'createIndexes',
@@ -51,14 +34,12 @@ const SCHEMA_MUTATING = new Set([
   'dropIndexes',
   'drop',
   'rename',
-  // Atlas Search index methods
   'createSearchIndex',
   'createSearchIndexes',
   'updateSearchIndex',
   'dropSearchIndex',
 ]);
 
-/** Read-only index operations – pass through without eviction. */
 const SCHEMA_READ = new Set([
   'listIndexes',
   'indexes',
@@ -67,7 +48,6 @@ const SCHEMA_READ = new Set([
   'listSearchIndexes',
 ]);
 
-/** Always pass through to the driver with no caching or eviction. */
 const PASSTHROUGH = new Set([
   'watch',
   'initializeOrderedBulkOp',
@@ -76,24 +56,29 @@ const PASSTHROUGH = new Set([
   'isCapped',
 ]);
 
-/**
- * Aggregate pipeline write-stage names. If a pipeline contains any of these,
- * the aggregate call is treated as a write.
- */
 const AGGREGATE_WRITE_STAGES = new Set(['$out', '$merge']);
 
 /**
- * Classifies a method call on a Collection.
+ * Classifies an operation name and its arguments.
  *
- * @param {string} method  - method name
- * @param {Array}  args    - method arguments (used for 'aggregate')
- * @returns {'cacheable_read'|'write'|'schema_mutating'|'schema_read'|'passthrough'}
+ * @param {string} method
+ * @param {Array}  [args]
+ * @returns {'find'|'cacheable_read'|'write'|'schema_mutating'|'schema_read'|'passthrough'}
  */
-function classify(method, args) {
-  if (method === 'find') return 'find'; // handled separately via cursor
+function classify(method, args = []) {
+  if (method === 'find') return 'find';
 
   if (method === 'aggregate') {
-    return classifyAggregate(args);
+    const pipeline = Array.isArray(args[0]) ? args[0] : [];
+    for (let i = 0; i < pipeline.length; i++) {
+      const stage = pipeline[i];
+      if (stage && typeof stage === 'object') {
+        for (const k of Object.keys(stage)) {
+          if (AGGREGATE_WRITE_STAGES.has(k)) return 'write';
+        }
+      }
+    }
+    return 'cacheable_read';
   }
 
   if (CACHEABLE_READS.has(method)) return 'cacheable_read';
@@ -102,20 +87,7 @@ function classify(method, args) {
   if (SCHEMA_READ.has(method)) return 'schema_read';
   if (PASSTHROUGH.has(method)) return 'passthrough';
 
-  // Safe default: unknown methods are always pass-through
   return 'passthrough';
-}
-
-function classifyAggregate(args) {
-  const pipeline = Array.isArray(args[0]) ? args[0] : [];
-  for (const stage of pipeline) {
-    if (stage && typeof stage === 'object') {
-      for (const key of Object.keys(stage)) {
-        if (AGGREGATE_WRITE_STAGES.has(key)) return 'write';
-      }
-    }
-  }
-  return 'cacheable_read';
 }
 
 module.exports = {

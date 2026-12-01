@@ -1,28 +1,21 @@
 'use strict';
 
 /**
- * keys.js
+ * src/keys.js
  *
- * Turns a MongoDB operation and its arguments into a stable, deterministic
- * cache key.
- *
- * Steps:
- *   1. Build a canonical descriptor object from the operation parameters.
- *   2. Recursively sort object keys so { a:1, b:2 } and { b:2, a:1 } produce
- *      the same key.
- *   3. Serialize with EJSON (from the mongodb package) to handle BSON types
- *      correctly (ObjectId, Date, Decimal128, Long, Binary, RegExp, …).
- *   4. Hash the resulting string with SHA-256 so the final key is fixed-size.
- *
- * The canonical string is preserved in debug mode so collisions can be
- * investigated.
+ * Deterministic EJSON cache key generation:
+ *   1. Normalizes and extracts result-affecting query parameters.
+ *   2. Recursively sorts plain object keys so that property order ({ a: 1, b: 2 }
+ *      vs { b: 2, a: 1 }) produces identical keys.
+ *   3. Serializes via MongoDB's EJSON (Canonical mode, relaxed: false) to preserve
+ *      BSON types (ObjectId, Long, Date, Decimal128, Binary, RegExp, etc.).
+ *   4. Generates a fixed-length 64-character SHA-256 hex digest for O(1) map keys.
  */
 
 const { createHash } = require('crypto');
 const { EJSON } = require('bson');
 
-// Properties from operation options that affect query results and must be
-// part of the cache key.
+// Driver options that alter the query results and must be included in the cache key
 const RESULT_AFFECTING_OPTIONS = new Set([
   'projection',
   'sort',
@@ -39,30 +32,28 @@ const RESULT_AFFECTING_OPTIONS = new Set([
 ]);
 
 /**
- * Recursively sorts object keys so that two logically equal objects always
- * produce the same serialized form.
- *
- * Arrays are NOT sorted – array order is semantically significant in MongoDB
- * filters and pipelines.
+ * Recursively sorts plain object keys. Arrays are preserved as-is.
+ * BSON types, Dates, RegExps, Buffers are preserved for EJSON serialization.
  *
  * @param {*} val
  * @returns {*}
  */
 function canonicalize(val) {
   if (val === null || val === undefined) return val;
-  if (Array.isArray(val)) return val.map(canonicalize);
 
-  if (val && typeof val === 'object') {
-    // Preserve BSON types as-is for EJSON serialization
+  if (Array.isArray(val)) {
+    return val.map(canonicalize);
+  }
+
+  if (typeof val === 'object') {
     if (typeof val._bsontype === 'string') return val;
-    if (val instanceof Date) return val;
-    if (val instanceof RegExp) return val;
-    if (val instanceof Buffer) return val;
+    if (val instanceof Date || val instanceof RegExp || Buffer.isBuffer(val)) return val;
 
-    // Plain object: sort keys
     const sorted = {};
-    for (const key of Object.keys(val).sort()) {
-      sorted[key] = canonicalize(val[key]);
+    const keys = Object.keys(val).sort();
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      sorted[k] = canonicalize(val[k]);
     }
     return sorted;
   }
@@ -71,7 +62,7 @@ function canonicalize(val) {
 }
 
 /**
- * Picks only the options that actually affect query results.
+ * Extracts only result-affecting options from driver options.
  *
  * @param {object} options
  * @returns {object}
@@ -79,24 +70,26 @@ function canonicalize(val) {
 function pickResultOptions(options) {
   if (!options || typeof options !== 'object') return {};
   const out = {};
-  for (const key of Object.keys(options)) {
-    if (RESULT_AFFECTING_OPTIONS.has(key)) {
-      out[key] = options[key];
+  const keys = Object.keys(options);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (RESULT_AFFECTING_OPTIONS.has(k)) {
+      out[k] = options[k];
     }
   }
   return out;
 }
 
 /**
- * Builds a cache key string for a read operation.
+ * Builds a deterministic cache key for an operation.
  *
  * @param {object} params
- * @param {string}  params.db         - database name
- * @param {string}  params.collection - collection name
- * @param {string}  params.op         - operation name (e.g. 'findOne')
- * @param {*}       params.filter     - query filter
- * @param {object}  params.options    - driver options (projection, sort, …)
- * @param {string|null} params.scope  - user-scope string (section 13)
+ * @param {string} params.db
+ * @param {string} params.collection
+ * @param {string} params.op
+ * @param {*}      [params.filter]
+ * @param {object} [params.options]
+ * @param {string|null} [params.scope]
  * @returns {{ key: string, canonical: string }}
  */
 function buildKey({ db, collection, op, filter = {}, options = {}, scope = null }) {
@@ -107,6 +100,7 @@ function buildKey({ db, collection, op, filter = {}, options = {}, scope = null 
     filter: canonicalize(filter),
     options: canonicalize(pickResultOptions(options)),
   };
+
   if (scope !== null && scope !== undefined) {
     descriptor.scope = scope;
   }
@@ -117,11 +111,10 @@ function buildKey({ db, collection, op, filter = {}, options = {}, scope = null 
 }
 
 /**
- * Builds a cache key for a `find()` cursor, which accumulates its parameters
- * through chained modifier calls.
+ * Builds a deterministic cache key for a Find cursor.
  *
- * @param {object} cursorState - the recorded state from CachedCursor
- * @param {string|null} scope
+ * @param {object} cursorState
+ * @param {string|null} [scope]
  * @returns {{ key: string, canonical: string }}
  */
 function buildCursorKey(cursorState, scope = null) {
@@ -140,9 +133,18 @@ function buildCursorKey(cursorState, scope = null) {
       batchSize: cursorState.batchSize,
       maxTimeMS: cursorState.maxTimeMS,
       comment: cursorState.comment,
+      allowDiskUse: cursorState.allowDiskUse,
+      readPreference: cursorState.readPreference,
+      let: cursorState.let,
     },
     scope,
   });
 }
 
-module.exports = { buildKey, buildCursorKey, canonicalize, pickResultOptions };
+module.exports = {
+  buildKey,
+  buildCursorKey,
+  canonicalize,
+  pickResultOptions,
+  RESULT_AFFECTING_OPTIONS,
+};

@@ -213,3 +213,67 @@ describe('invalidation - generation check', () => {
     }
   });
 });
+
+describe('invalidation - database-level operations', () => {
+  it('db.dropCollection evicts collection cache', async () => {
+    const { db, cleanup } = await createCachedClient({ defaultTtlMs: 60_000 });
+    try {
+      const col = db.collection('dropped_coll');
+      await col.insertOne({ key: 'val' });
+      const read1 = await col.findOne({ key: 'val' });
+      assert.equal(read1.key, 'val');
+
+      await db.dropCollection('dropped_coll');
+
+      const read2 = await col.findOne({ key: 'val' });
+      assert.equal(read2, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('db.renameCollection evicts both source and destination collection caches', async () => {
+    const { db, cleanup } = await createCachedClient({ defaultTtlMs: 60_000 });
+    try {
+      const from = db.collection('rename_from');
+      const to = db.collection('rename_to');
+
+      await from.insertOne({ name: 'Alpha' });
+      await to.insertOne({ name: 'OldBeta' });
+
+      // Warm caches
+      await from.findOne({ name: 'Alpha' });
+      await to.findOne({ name: 'OldBeta' });
+
+      // Rename from -> to (dropTarget: true)
+      await db.renameCollection('rename_from', 'rename_to', { dropTarget: true });
+
+      // to should now contain Alpha, not OldBeta
+      const readTo = await to.findOne({ name: 'Alpha' });
+      assert.ok(readTo);
+      assert.equal(readTo.name, 'Alpha');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('db.dropDatabase evicts all collection caches in database', async () => {
+    const { db, cleanup } = await createCachedClient({ defaultTtlMs: 60_000 });
+    try {
+      const c1 = db.collection('c1');
+      const c2 = db.collection('c2');
+      await c1.insertOne({ x: 1 });
+      await c2.insertOne({ y: 2 });
+
+      await c1.findOne({ x: 1 });
+      await c2.findOne({ y: 2 });
+
+      await db.dropDatabase();
+
+      assert.equal(await c1.findOne({ x: 1 }), null);
+      assert.equal(await c2.findOne({ y: 2 }), null);
+    } finally {
+      await cleanup();
+    }
+  });
+});

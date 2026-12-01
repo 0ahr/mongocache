@@ -115,4 +115,85 @@ describe('concurrency - integration reads/writes', () => {
       await cleanup();
     }
   });
+
+  it('concurrent stampede callers receive independent cloned objects', async () => {
+    const { db, cleanup } = await createCachedClient({ defaultTtlMs: 60_000 });
+    try {
+      const col = db.collection('conc_clone');
+      await col.insertOne({ key: 'shared', nested: { count: 1 } });
+
+      // Clear cache and fire two concurrent reads (stampede)
+      const [r1, r2] = await Promise.all([
+        col.findOne({ key: 'shared' }),
+        col.findOne({ key: 'shared' }),
+      ]);
+
+      // Mutate r1; r2 and subsequent cached reads must NOT see the mutation
+      r1.nested.count = 999;
+      assert.equal(r2.nested.count, 1, 'waiter must receive an independent clone');
+
+      const r3 = await col.findOne({ key: 'shared' });
+      assert.equal(r3.nested.count, 1, 'cache must not be mutated');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('post-write reader does not join stale pre-write in-flight query', async () => {
+    const { executeCachedRead } = require('../../src/reader');
+    const { Store } = require('../../src/engine/store');
+    const { InFlight } = require('../../src/engine/inflight');
+    const { Generations } = require('../../src/engine/generations');
+    const { evictOnWrite } = require('../../src/invalidation/write');
+
+    const store = new Store({ maxEntries: 100, maxMemoryBytes: 1024 * 1024 });
+    const inflight = new InFlight();
+    const generations = new Generations();
+    const engine = {
+      store,
+      inflight,
+      generations,
+      config: { enabled: true, defaultTtlMs: 60_000, clone: true },
+      metrics: null,
+    };
+
+    let releaseOldRead;
+    const oldReadGate = new Promise(r => { releaseOldRead = r; });
+    let dbValue = 'old';
+
+    const makeRead = () => executeCachedRead({
+      engine,
+      collKey: 'db.items',
+      collName: 'items',
+      keyParams: { db: 'db', collection: 'items', op: 'findOne', filter: { id: 1 } },
+      driverCall: async () => {
+        if (dbValue === 'old') {
+          await oldReadGate;
+          return { id: 1, v: 'old' };
+        }
+        return { id: 1, v: 'new' };
+      },
+    });
+
+    // 1. Start slow read at gen 0
+    const pOld = makeRead();
+    await new Promise(r => setTimeout(r, 5));
+
+    // 2. Write happens -> DB now has 'new', cache evicted, gen becomes 1
+    dbValue = 'new';
+    evictOnWrite(store, generations, 'db.items');
+
+    // 3. New read arrives at gen 1 -> MUST NOT join pOld!
+    const resNew = await makeRead();
+    assert.equal(resNew.v, 'new');
+
+    // 4. Release old read -> must NOT overwrite cache with 'old'
+    releaseOldRead();
+    const resOld = await pOld;
+    assert.equal(resOld.v, 'old');
+
+    // 5. Subsequent cache read MUST still return 'new'
+    const resAfter = await makeRead();
+    assert.equal(resAfter.v, 'new', 'cache must not be poisoned by pre-write in-flight query');
+  });
 });

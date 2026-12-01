@@ -1,28 +1,22 @@
 'use strict';
 
 /**
- * clone.js
+ * src/clone.js
  *
- * Returns a deep clone of a cached value so that callers cannot corrupt the
- * shared in-process cache by mutating the object they receive.
+ * Fast and BSON-safe deep clone utility.
  *
- * Strategy:
- *   - null / undefined / primitive: return as-is
- *   - Date: new Date(value.getTime())
- *   - Array: map recursively
- *   - Plain object: clone each own enumerable property
- *   - Everything else (Buffer, Map, Set, BSON types, ...): structuredClone
- *     when available, falling back to JSON round-trip for BSON-safe values.
- *
- * Performance note: cloning is proportional to the size of the document.
- * Callers who know they will not mutate results can pass { clone: false }
- * to skip this step.
+ * Requirements:
+ *   - Return independent copies of documents and subdocuments so callers cannot
+ *     accidentally mutate the shared in-process cache.
+ *   - Correctly preserve BSON types (ObjectId, Long, Decimal128, Binary, Timestamp,
+ *     Date, etc.) with their full prototypes, constructors, and methods.
+ *     (Native structuredClone strips custom BSON class prototypes, which breaks
+ *     doc._id.toHexString(), doc._id.equals(), etc.).
+ *   - Maximize performance on the hot path (plain JSON-like objects and arrays).
  */
 
-const hasStructuredClone = typeof structuredClone === 'function';
-
 /**
- * Recursively clones a value.
+ * Recursively clones a value while preserving BSON types and JavaScript primitives.
  *
  * @param {*} val
  * @returns {*}
@@ -31,38 +25,85 @@ function deepClone(val) {
   if (val === null || val === undefined) return val;
 
   const type = typeof val;
-  if (type !== 'object' && type !== 'function') return val; // primitive
+  if (type !== 'object') return val; // primitives (number, string, boolean, symbol, bigint)
 
-  if (val instanceof Date) return new Date(val.getTime());
+  // Fast path for Date
+  if (val instanceof Date) {
+    return new Date(val.getTime());
+  }
 
+  // Fast path for Buffer
+  if (Buffer.isBuffer(val)) {
+    return Buffer.from(val);
+  }
+
+  // Fast path for RegExp
+  if (val instanceof RegExp) {
+    return new RegExp(val.source, val.flags);
+  }
+
+  // BSON types preservation
+  if (val._bsontype) {
+    switch (val._bsontype) {
+      case 'ObjectId':
+        return new val.constructor(val.id);
+      case 'Binary':
+        return new val.constructor(Buffer.from(val.buffer), val.sub_type);
+      case 'Long':
+        return new val.constructor(val.low, val.high, val.unsigned);
+      case 'Decimal128':
+        return new val.constructor(val.bytes);
+      case 'Timestamp':
+        return new val.constructor(val);
+      default:
+        // Other BSON types (e.g. MinKey, MaxKey, BSONSymbol, Int32, Double) are
+        // immutable value representations; return directly to preserve prototype.
+        return val;
+    }
+  }
+
+  // Arrays
   if (Array.isArray(val)) {
-    const out = new Array(val.length);
-    for (let i = 0; i < val.length; i++) {
-      out[i] = deepClone(val[i]);
+    const len = val.length;
+    const copy = new Array(len);
+    for (let i = 0; i < len; i++) {
+      copy[i] = deepClone(val[i]);
     }
-    return out;
+    return copy;
   }
 
-  // Plain objects – check constructor to avoid cloning BSON types incorrectly
+  // Plain objects (standard MongoDB documents and subdocuments)
   if (val.constructor === Object || val.constructor === undefined) {
-    const out = Object.create(Object.getPrototypeOf(val));
-    for (const key of Object.keys(val)) {
-      out[key] = deepClone(val[key]);
+    const proto = Object.getPrototypeOf(val);
+    const copy = proto === null ? Object.create(null) : {};
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      copy[key] = deepClone(val[key]);
     }
-    return out;
+    return copy;
   }
 
-  // For everything else (Buffer, BSON types, Map, Set …) use structuredClone
-  // when available, otherwise fall back gracefully.
-  if (hasStructuredClone) {
-    try {
-      return structuredClone(val);
-    } catch {
-      // structuredClone cannot clone some host objects; fall through
+  // Fallback for Map
+  if (val instanceof Map) {
+    const copy = new Map();
+    for (const [k, v] of val.entries()) {
+      copy.set(deepClone(k), deepClone(v));
     }
+    return copy;
   }
 
-  // Last-resort: return as-is. The caller is informed of this risk in docs.
+  // Fallback for Set
+  if (val instanceof Set) {
+    const copy = new Set();
+    for (const v of val) {
+      copy.add(deepClone(v));
+    }
+    return copy;
+  }
+
+  // If object is an instance of an unknown custom class, return as-is rather
+  // than running structuredClone which destroys prototypes.
   return val;
 }
 

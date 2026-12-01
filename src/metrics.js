@@ -1,19 +1,10 @@
 'use strict';
 
 /**
- * metrics.js
+ * src/metrics.js
  *
- * Lightweight counters and timings for cache observability.
- * All metrics are in-process only. They are reset when the process restarts.
- *
- * Usage:
- *   const m = new Metrics();
- *   m.hit('users', 'findOne');
- *   m.miss('users', 'find');
- *   const timer = m.startTimer();
- *   // ... work ...
- *   timer.end('users', 'findOne', 'hit');
- *   console.log(m.snapshot());
+ * Lightweight, in-process observability metrics: counters, eviction breakdown,
+ * latency percentiles (p50, p95, p99), and per-collection hit/miss tracking.
  */
 
 class Metrics {
@@ -21,20 +12,21 @@ class Metrics {
     this._hits = 0;
     this._misses = 0;
     this._bypasses = 0;
-    this._evictions = { write: 0, ttl: 0, lru: 0, memory: 0, generation: 0 };
-    this._inflight = 0;      // deduplications that reused an in-flight promise
     this._errors = 0;
-
-    // per-collection breakdown
+    this._inflight = 0;
+    this._evictions = { write: 0, ttl: 0, lru: 0, memory: 0, generation: 0 };
     this._byCollection = new Map(); // collectionName -> { hits, misses }
 
-    // latency samples (ms) – keep the last 1 000 for percentile calculations
-    this._hitLatencies = [];
-    this._missLatencies = [];
     this._maxSamples = 1_000;
+    this._hitLatencies = new Float64Array(this._maxSamples);
+    this._hitLatCount = 0;
+    this._hitLatIdx = 0;
+    this._missLatencies = new Float64Array(this._maxSamples);
+    this._missLatCount = 0;
+    this._missLatIdx = 0;
   }
 
-  // ── counters ─────────────────────────────────────────────────────────────
+  // ── counters ──────────────────────────────────────────────────────────────
 
   hit(collection) {
     this._hits++;
@@ -50,6 +42,14 @@ class Metrics {
     this._bypasses++;
   }
 
+  error() {
+    this._errors++;
+  }
+
+  inflight() {
+    this._inflight++;
+  }
+
   evict(cause) {
     if (cause in this._evictions) {
       this._evictions[cause]++;
@@ -58,21 +58,12 @@ class Metrics {
     }
   }
 
-  inflight() {
-    this._inflight++;
-  }
-
-  error() {
-    this._errors++;
-  }
-
-  // ── timings ───────────────────────────────────────────────────────────────
+  // ── latency timer ─────────────────────────────────────────────────────────
 
   /**
-   * Returns a timer object. Call timer.end(kind) when the operation completes.
-   * kind is 'hit' or 'miss'.
+   * Starts a high-resolution timer. Call timer.end('hit' | 'miss') when done.
    *
-   * @returns {{ end: (kind: string) => void }}
+   * @returns {{ end: (kind: 'hit' | 'miss') => void }}
    */
   startTimer() {
     const start = performance.now();
@@ -80,27 +71,29 @@ class Metrics {
       end: (kind) => {
         const ms = performance.now() - start;
         if (kind === 'hit') {
-          this._pushSample(this._hitLatencies, ms);
+          this._hitLatencies[this._hitLatIdx] = ms;
+          this._hitLatIdx = (this._hitLatIdx + 1) % this._maxSamples;
+          if (this._hitLatCount < this._maxSamples) this._hitLatCount++;
         } else if (kind === 'miss') {
-          this._pushSample(this._missLatencies, ms);
+          this._missLatencies[this._missLatIdx] = ms;
+          this._missLatIdx = (this._missLatIdx + 1) % this._maxSamples;
+          if (this._missLatCount < this._maxSamples) this._missLatCount++;
         }
       },
     };
   }
 
-  // ── snapshot ──────────────────────────────────────────────────────────────
+  // ── snapshot & reset ──────────────────────────────────────────────────────
 
   /**
-   * Returns a plain object with all current metrics.
+   * Returns a snapshot object conforming to the mongocache metrics schema.
    *
    * @param {{ entryCount?: number, estimatedMemoryBytes?: number }} storeInfo
    * @returns {object}
    */
   snapshot(storeInfo = {}) {
-    const hitRate =
-      this._hits + this._misses > 0
-        ? this._hits / (this._hits + this._misses)
-        : null;
+    const total = this._hits + this._misses;
+    const hitRate = total > 0 ? round(this._hits / total) : null;
 
     return {
       hits: this._hits,
@@ -111,15 +104,15 @@ class Metrics {
       evictions: { ...this._evictions },
       inflightDeduplications: this._inflight,
       latency: {
-        hit: computeStats(this._hitLatencies),
-        miss: computeStats(this._missLatencies),
+        hit: computeStats(this._hitLatencies, this._hitLatCount),
+        miss: computeStats(this._missLatencies, this._missLatCount),
       },
       byCollection: Object.fromEntries(
-        [...this._byCollection.entries()].map(([k, v]) => [k, { ...v }])
+        Array.from(this._byCollection.entries()).map(([k, v]) => [k, { ...v }])
       ),
       store: {
-        entryCount: storeInfo.entryCount ?? null,
-        estimatedMemoryBytes: storeInfo.estimatedMemoryBytes ?? null,
+        entryCount: storeInfo.entryCount ?? 0,
+        estimatedMemoryBytes: storeInfo.estimatedMemoryBytes ?? 0,
       },
     };
   }
@@ -128,36 +121,40 @@ class Metrics {
     this._hits = 0;
     this._misses = 0;
     this._bypasses = 0;
-    this._evictions = { write: 0, ttl: 0, lru: 0, memory: 0, generation: 0 };
-    this._inflight = 0;
     this._errors = 0;
+    this._inflight = 0;
+    this._evictions = { write: 0, ttl: 0, lru: 0, memory: 0, generation: 0 };
     this._byCollection.clear();
-    this._hitLatencies = [];
-    this._missLatencies = [];
+    this._hitLatCount = 0;
+    this._hitLatIdx = 0;
+    this._missLatCount = 0;
+    this._missLatIdx = 0;
   }
 
   // ── private ───────────────────────────────────────────────────────────────
 
   _bumpCollection(collection, field) {
     if (!collection) return;
-    if (!this._byCollection.has(collection)) {
-      this._byCollection.set(collection, { hits: 0, misses: 0 });
+    let entry = this._byCollection.get(collection);
+    if (!entry) {
+      entry = { hits: 0, misses: 0 };
+      this._byCollection.set(collection, entry);
     }
-    this._byCollection.get(collection)[field]++;
-  }
-
-  _pushSample(arr, ms) {
-    arr.push(ms);
-    if (arr.length > this._maxSamples) arr.shift();
+    entry[field]++;
   }
 }
 
-function computeStats(samples) {
-  if (!samples.length) return { count: 0, mean: null, p50: null, p95: null, p99: null };
-  const sorted = [...samples].sort((a, b) => a - b);
-  const mean = sorted.reduce((s, v) => s + v, 0) / sorted.length;
+function computeStats(buf, count) {
+  if (!count) {
+    return { count: 0, mean: null, p50: null, p95: null, p99: null };
+  }
+  const sorted = buf.subarray(0, count).slice().sort();
+  let sum = 0;
+  for (let i = 0; i < count; i++) sum += sorted[i];
+  const mean = sum / count;
+
   return {
-    count: sorted.length,
+    count,
     mean: round(mean),
     p50: round(percentile(sorted, 0.5)),
     p95: round(percentile(sorted, 0.95)),

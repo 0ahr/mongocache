@@ -1,38 +1,27 @@
 'use strict';
 
 /**
- * engine/store.js
+ * src/engine/store.js
  *
- * In-process LRU cache with TTL and memory accounting.
+ * High-performance in-process LRU cache with TTL, memory accounting, and an
+ * inverted collection index for O(K) write evictions instead of O(N) full scans.
  *
- * Data structure:
- *   A Map (which preserves insertion order) is used as an LRU store.
- *   On every access the entry is moved to the end of the Map (delete + re-set).
- *   Eviction removes from the front of the Map (the least recently used).
- *
- * Each entry has the shape:
- *   {
- *     value,        // the cached result (already cloned before storage)
- *     expiresAt,    // Date.now() + ttlMs
- *     collection,   // "<db>.<collection>" for collection-level eviction
- *     sizeBytes,    // estimated size for memory accounting
- *   }
- *
- * Eviction causes tracked for metrics:
- *   'ttl'    – expired on access
- *   'lru'    – evicted because maxEntries was exceeded
- *   'memory' – evicted because maxMemoryMb was exceeded
- *   'write'  – explicit eviction triggered by a write operation
+ * Design:
+ *   - LRU Store: Map<key, entry> maintains access order in JavaScript V8 engine.
+ *   - Inverted Collection Index: Map<collKey, Set<key>> allows instant O(K) eviction
+ *     of only the keys belonging to an affected collection when writes occur.
+ *   - Dual eviction triggers: maxEntries limit and maxMemoryBytes limit.
+ *   - Lazy TTL expiration on get().
  */
 
-const SIZE_OVERHEAD_PER_ENTRY = 128; // bytes of Map/object overhead estimate
+const SIZE_OVERHEAD_PER_ENTRY = 128; // Estimated Map and entry object overhead in bytes
 
 class Store {
   /**
    * @param {object} opts
    * @param {number} opts.maxEntries      - maximum number of entries
    * @param {number} opts.maxMemoryBytes  - memory budget in bytes
-   * @param {Metrics|null} opts.metrics   - optional Metrics instance
+   * @param {object|null} opts.metrics   - optional Metrics instance
    */
   constructor({ maxEntries, maxMemoryBytes, metrics = null }) {
     this._maxEntries = maxEntries;
@@ -41,15 +30,19 @@ class Store {
 
     /** @type {Map<string, object>} */
     this._map = new Map();
+
+    /** @type {Map<string, Set<string>>} Inverted index: collKey -> Set of keys */
+    this._byCollection = new Map();
+
     this._estimatedBytes = 0;
   }
 
-  // ── public read/write ────────────────────────────────────────────────────
+  // ── public accessors ──────────────────────────────────────────────────────
 
   /**
    * Returns the entry for `key` if it exists and has not expired.
    * Expired entries are removed lazily.
-   * On a hit the entry is moved to the end (most-recently-used).
+   * Moves the accessed entry to the most-recently-used position.
    *
    * @param {string} key
    * @returns {object|undefined}
@@ -63,7 +56,7 @@ class Store {
       return undefined;
     }
 
-    // Move to end (most recently used)
+    // Refresh position to MRU (end of map)
     this._map.delete(key);
     this._map.set(key, entry);
     return entry;
@@ -75,15 +68,14 @@ class Store {
    * @param {string} key
    * @param {*}      value
    * @param {object} opts
-   * @param {number}  opts.ttlMs
-   * @param {string}  opts.collection  - "<db>.<collection>"
+   * @param {number} opts.ttlMs
+   * @param {string} opts.collection  - "<db>.<collection>"
    */
   set(key, value, { ttlMs, collection }) {
-    // Remove existing entry first (to update size accounting correctly)
-    if (this._map.has(key)) {
-      const old = this._map.get(key);
-      this._estimatedBytes -= old.sizeBytes;
-      this._map.delete(key);
+    // If key already exists, remove it first to keep size accounting accurate
+    const existing = this._map.get(key);
+    if (existing) {
+      this._remove(key, existing, null);
     }
 
     const sizeBytes = estimateSize(value) + SIZE_OVERHEAD_PER_ENTRY;
@@ -97,22 +89,57 @@ class Store {
     this._map.set(key, entry);
     this._estimatedBytes += sizeBytes;
 
+    // Track in inverted collection index
+    if (collection) {
+      let set = this._byCollection.get(collection);
+      if (!set) {
+        set = new Set();
+        this._byCollection.set(collection, set);
+      }
+      set.add(key);
+    }
+
     this._enforceLimits();
   }
 
   /**
-   * Removes all entries for a given collection key.
+   * Removes all entries for a given collection in O(K) time.
    *
    * @param {string} collectionKey - "<db>.<collection>"
-   * @param {string} cause         - eviction cause for metrics
+   * @param {string} [cause='write']
    * @returns {number} number of entries removed
    */
   evictCollection(collectionKey, cause = 'write') {
+    const collKeys = this._byCollection.get(collectionKey);
+    if (!collKeys || collKeys.size === 0) return 0;
+
     let count = 0;
-    for (const [key, entry] of this._map) {
-      if (entry.collection === collectionKey) {
-        this._remove(key, entry, cause);
+    // Iterate over a copy because _remove mutates the Set
+    const keys = Array.from(collKeys);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const entry = this._map.get(k);
+      if (entry) {
+        this._remove(k, entry, cause);
         count++;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Removes all entries for an entire database in O(K) time.
+   *
+   * @param {string} dbName
+   * @param {string} [cause='write']
+   * @returns {number} number of entries removed
+   */
+  evictDatabase(dbName, cause = 'write') {
+    const prefix = `${dbName}.`;
+    let count = 0;
+    for (const collKey of Array.from(this._byCollection.keys())) {
+      if (collKey.startsWith(prefix)) {
+        count += this.evictCollection(collKey, cause);
       }
     }
     return count;
@@ -122,22 +149,25 @@ class Store {
    * Removes a single entry by key.
    *
    * @param {string} key
-   * @param {string} cause
+   * @param {string} [cause='write']
    */
   evictKey(key, cause = 'write') {
     const entry = this._map.get(key);
-    if (entry) this._remove(key, entry, cause);
+    if (entry) {
+      this._remove(key, entry, cause);
+    }
   }
 
   /**
-   * Removes all entries.
+   * Removes all entries and clears all indices.
    */
   clear() {
     this._map.clear();
+    this._byCollection.clear();
     this._estimatedBytes = 0;
   }
 
-  // ── statistics ───────────────────────────────────────────────────────────
+  // ── statistics ────────────────────────────────────────────────────────────
 
   get entryCount() {
     return this._map.size;
@@ -147,43 +177,48 @@ class Store {
     return this._estimatedBytes;
   }
 
-  // ── private ───────────────────────────────────────────────────────────────
+  // ── private helpers ───────────────────────────────────────────────────────
 
   _remove(key, entry, cause) {
     this._map.delete(key);
     this._estimatedBytes -= entry.sizeBytes;
-    if (this._metrics) this._metrics.evict(cause);
+
+    if (entry.collection) {
+      const collKeys = this._byCollection.get(entry.collection);
+      if (collKeys) {
+        collKeys.delete(key);
+        if (collKeys.size === 0) {
+          this._byCollection.delete(entry.collection);
+        }
+      }
+    }
+
+    if (cause && this._metrics) {
+      this._metrics.evict(cause);
+    }
   }
 
   _enforceLimits() {
-    // Evict LRU entries until within entry limit
+    // Evict least recently used (front of Map) when maxEntries exceeded
     while (this._map.size > this._maxEntries) {
-      const [oldestKey, oldestEntry] = this._map.entries().next().value;
+      const oldestKey = this._map.keys().next().value;
+      const oldestEntry = this._map.get(oldestKey);
       this._remove(oldestKey, oldestEntry, 'lru');
     }
 
-    // Evict LRU entries until within memory limit
+    // Evict least recently used when maxMemoryBytes exceeded
     while (this._estimatedBytes > this._maxMemoryBytes && this._map.size > 0) {
-      const [oldestKey, oldestEntry] = this._map.entries().next().value;
+      const oldestKey = this._map.keys().next().value;
+      const oldestEntry = this._map.get(oldestKey);
       this._remove(oldestKey, oldestEntry, 'memory');
     }
   }
 }
 
-// ── Size estimation ────────────────────────────────────────────────────────
+// ── Size estimation ─────────────────────────────────────────────────────────
 
 /**
- * Estimates the heap size of a JSON-serializable value in bytes.
- * This is an approximation; not an exact measurement.
- *
- * Rules of thumb:
- *   - null/undefined/boolean: 8 bytes
- *   - number: 8 bytes
- *   - string: 2 * length bytes (UTF-16 internal representation in V8)
- *   - object: sum of key+value estimates + overhead
- *   - array: sum of element estimates + overhead
- *   - Buffer: byteLength
- *   - BSON types: 32 bytes estimate
+ * Estimates the memory footprint of a cached value in bytes.
  *
  * @param {*} val
  * @returns {number}
@@ -192,28 +227,30 @@ function estimateSize(val) {
   if (val === null || val === undefined) return 8;
 
   const type = typeof val;
-  if (type === 'boolean') return 8;
-  if (type === 'number') return 8;
-  if (type === 'string') return 2 * val.length + 24;
+  if (type === 'boolean' || type === 'number') return 8;
+  if (type === 'string') return val.length * 2 + 24;
 
   if (Buffer.isBuffer(val)) return val.byteLength + 32;
 
   if (Array.isArray(val)) {
-    let size = 32; // array overhead
-    for (const item of val) size += estimateSize(item);
+    let size = 32;
+    for (let i = 0; i < val.length; i++) {
+      size += estimateSize(val[i]);
+    }
     return size;
   }
 
   if (type === 'object') {
-    // BSON type heuristic
-    if (typeof val._bsontype === 'string') return 48;
+    if (val._bsontype) return 48;
     if (val instanceof Date) return 32;
     if (val instanceof RegExp) return 32 + val.source.length * 2;
 
-    let size = 56; // object overhead
-    for (const key of Object.keys(val)) {
-      size += 2 * key.length + 8; // key string + property slot
-      size += estimateSize(val[key]);
+    let size = 56;
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      size += k.length * 2 + 8;
+      size += estimateSize(val[k]);
     }
     return size;
   }

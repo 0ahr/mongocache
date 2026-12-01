@@ -1,21 +1,16 @@
 'use strict';
 
 /**
- * client.js
+ * src/client.js
  *
- * CachedMongoClient wraps the driver's MongoClient.
+ * CachedMongoClient wraps the official mongodb driver's MongoClient.
  *
- * The constructor accepts the same arguments as the driver plus an extra
- * `cache` option (which is stripped before passing to the driver).
- *
- * On connection it builds the cache engine (Store + InFlight + Generations +
- * Metrics) and optionally starts the change-stream invalidator.
- *
- * API surface that callers rely on:
- *   connect()     – connect to MongoDB and initialize the engine
- *   db(name)      – returns a CachedDb
- *   close()       – close connection and clean up
- *   cacheStats()  – returns a snapshot of cache metrics
+ * Drop-in compatibility:
+ *   - Same constructor parameters (with optional `cache` configuration block).
+ *   - Static MongoClient.connect() supported.
+ *   - Transparently initializes caching engine (Store, InFlight, Generations, Metrics).
+ *   - Starts ChangeStreamInvalidator when changeStreams: true.
+ *   - Exposes client.cacheStats(), client.resetCacheStats(), client.clearCache().
  */
 
 const { MongoClient: DriverMongoClient } = require('mongodb');
@@ -30,7 +25,7 @@ const { ChangeStreamInvalidator } = require('./invalidation/changeStream');
 class CachedMongoClient {
   /**
    * @param {string} url     - MongoDB connection string
-   * @param {object} options - driver options + optional `cache` key
+   * @param {object} [options] - Driver options + optional `cache` configuration object
    */
   constructor(url, options = {}) {
     const { cache: cacheOptions, ...driverOptions } = options;
@@ -38,18 +33,15 @@ class CachedMongoClient {
     this._driverOptions = driverOptions;
     this._url = url;
 
-    // The real driver client
     this._real = new DriverMongoClient(url, driverOptions);
 
-    // Engine components (initialized in connect())
     this._metrics = null;
     this._store = null;
     this._inflight = null;
     this._generations = null;
     this._engine = null;
-    this._changeStreamInvalidators = new Map(); // dbName → ChangeStreamInvalidator
+    this._changeStreamInvalidators = new Map(); // dbName -> ChangeStreamInvalidator
 
-    // Expose the driver client for edge cases
     this.driver = this._real;
 
     return new Proxy(this, {
@@ -64,7 +56,7 @@ class CachedMongoClient {
     });
   }
 
-  // ── lifecycle ─────────────────────────────────────────────────────────────
+  // ── connection lifecycle ──────────────────────────────────────────────────
 
   static async connect(url, options) {
     const client = new CachedMongoClient(url, options);
@@ -78,7 +70,6 @@ class CachedMongoClient {
   }
 
   async close(force) {
-    // Stop change streams
     for (const cs of this._changeStreamInvalidators.values()) {
       await cs.stop();
     }
@@ -87,12 +78,10 @@ class CachedMongoClient {
     return this._real.close(force);
   }
 
-  // ── db ────────────────────────────────────────────────────────────────────
+  // ── database factory ──────────────────────────────────────────────────────
 
   /**
-   * Returns a CachedDb for the given database name.
-   *
-   * Also starts a change-stream invalidator for this database if configured.
+   * Returns a CachedDb instance.
    *
    * @param {string} dbName
    * @param {object} [options]
@@ -101,7 +90,9 @@ class CachedMongoClient {
   db(dbName, options) {
     const realDb = this._real.db(dbName, options);
 
-    if (!this._engine) this._initEngine(); // safety: in case connect() was not awaited
+    if (!this._engine) {
+      this._initEngine();
+    }
 
     if (this._config.changeStreams && !this._changeStreamInvalidators.has(dbName)) {
       const cs = new ChangeStreamInvalidator({
@@ -120,39 +111,31 @@ class CachedMongoClient {
     return new CachedDb(realDb, this._engine, this._config.cacheScope ?? null);
   }
 
-  // ── metrics ───────────────────────────────────────────────────────────────
+  // ── metrics & cache operations ────────────────────────────────────────────
 
-  /**
-   * Returns a snapshot of cache metrics.
-   *
-   * @returns {object}
-   */
   cacheStats() {
     if (!this._metrics) return { enabled: false };
     return this._metrics.snapshot({
-      entryCount: this._store.entryCount,
-      estimatedMemoryBytes: this._store.estimatedMemoryBytes,
+      entryCount: this._store ? this._store.entryCount : 0,
+      estimatedMemoryBytes: this._store ? this._store.estimatedMemoryBytes : 0,
     });
   }
 
-  /**
-   * Resets all cache metrics counters.
-   */
   resetCacheStats() {
     if (this._metrics) this._metrics.reset();
   }
 
-  /**
-   * Clears all cache entries immediately (useful for testing).
-   */
   clearCache() {
     if (this._store) this._store.clear();
     if (this._generations) this._generations.clear();
+    if (this._inflight) this._inflight.clear();
   }
 
   // ── private ───────────────────────────────────────────────────────────────
 
   _initEngine() {
+    if (this._engine) return;
+
     const cfg = this._config;
     this._metrics = cfg.metrics ? new Metrics() : null;
     this._store = new Store({

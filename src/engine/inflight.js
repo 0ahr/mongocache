@@ -1,21 +1,14 @@
 'use strict';
 
 /**
- * engine/inflight.js
+ * src/engine/inflight.js
  *
  * Stampede (thundering-herd) protection.
  *
- * When many requests miss on the same cache key simultaneously, only the
- * first one actually queries MongoDB. All subsequent requests await the
- * same Promise that the first request created.
- *
- * Rules:
- *   - If the query fails, every waiter gets the error, and the in-flight
- *     entry is removed so the next request retries.
- *   - In-flight entries never count as cache hits; they represent work in
- *     progress, not stored results.
- *   - After the query finishes (success or failure) the entry is deleted
- *     from the map before resolving/rejecting waiters.
+ * Concurrent misses on the same cache key join the same in-flight Promise so that
+ * MongoDB is only queried once. Waiters all resolve simultaneously when the query
+ * completes. If an error occurs, it is propagated to all waiters, and the in-flight
+ * promise is removed so subsequent requests retry.
  */
 
 class InFlight {
@@ -25,7 +18,7 @@ class InFlight {
   }
 
   /**
-   * Returns whether a request for `key` is already in progress.
+   * Checks whether a request for `key` is currently in flight.
    *
    * @param {string} key
    * @returns {boolean}
@@ -47,18 +40,16 @@ class InFlight {
   /**
    * Executes `queryFn` for `key`, deduplicating concurrent calls.
    *
-   * If a request for `key` is already in progress, this method awaits the
-   * existing promise instead of calling `queryFn` again.
-   *
-   * @param {string}            key      - cache key
-   * @param {() => Promise<*>}  queryFn  - function that queries MongoDB
-   * @param {Metrics}           metrics  - optional metrics object
+   * @param {string}            key
+   * @param {() => Promise<*>}  queryFn
+   * @param {object|null}       [metrics]
    * @returns {Promise<*>}
    */
-  dedupe(key, queryFn, metrics) {
-    if (this._map.has(key)) {
+  dedupe(key, queryFn, metrics = null) {
+    const existing = this._map.get(key);
+    if (existing) {
       if (metrics) metrics.inflight();
-      return this._map.get(key);
+      return existing;
     }
 
     const promise = (async () => {
@@ -74,17 +65,39 @@ class InFlight {
   }
 
   /**
-   * Returns the number of in-flight requests.
+   * Like dedupe(), but also reports whether the caller was the leader
+   * (first to initiate the query) or a waiter that joined an in-flight promise.
    *
-   * @returns {number}
+   * @param {string}            key
+   * @param {() => Promise<*>}  queryFn
+   * @param {object|null}       [metrics]
+   * @returns {Promise<{ result: *, isLeader: boolean }>}
    */
+  async dedupeWithRole(key, queryFn, metrics = null) {
+    const existing = this._map.get(key);
+    if (existing) {
+      if (metrics) metrics.inflight();
+      const result = await existing;
+      return { result, isLeader: false };
+    }
+
+    const promise = (async () => {
+      try {
+        return await queryFn();
+      } finally {
+        this._map.delete(key);
+      }
+    })();
+
+    this._map.set(key, promise);
+    const result = await promise;
+    return { result, isLeader: true };
+  }
+
   get size() {
     return this._map.size;
   }
 
-  /**
-   * Removes all in-flight entries (for testing / shutdown).
-   */
   clear() {
     this._map.clear();
   }

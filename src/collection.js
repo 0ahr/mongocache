@@ -1,41 +1,28 @@
 'use strict';
 
 /**
- * collection.js
+ * src/collection.js
  *
- * CachedCollection wraps the driver's Collection and routes each method call
- * through the appropriate path:
- *
- *   cacheable_read   → check cache → DB on miss → store result
- *   find             → return CachedCursor
- *   aggregate        → return CachedAggregationCursor
- *   write            → DB → evict collection cache on success
- *   schema_mutating  → DB → evict collection cache on success
- *   schema_read      → DB (pass-through, no cache)
- *   passthrough      → DB (pass-through, no cache, no eviction)
- *   unknown          → DB (pass-through, safe default)
- *
- * Per-call options (passed in the options argument):
- *   cache: false         – bypass cache for this call
- *   cacheTtlMs: number   – override TTL for this call
- *   cacheScope: string   – user scope for this call
- *   clone: false         – skip result cloning (caller promises no mutation)
- *
- * These are stripped before arguments reach the driver.
+ * CachedCollection wraps MongoDB's Collection instance:
+ *   - Serves reads from in-process cache or delegates to driver on miss.
+ *   - Runs writes and schema mutations directly against MongoDB first, then
+ *     evicts affected cache entries upon confirmed success.
+ *   - Transparently handles FindCursor and AggregationCursor.
+ *   - Safely strips per-call caching options ({ cache, cacheTtlMs, cacheScope, clone })
+ *     before passing options to MongoDB.
  */
 
-const { buildKey } = require('./keys');
-const { deepClone } = require('./clone');
+const { executeCachedRead } = require('./reader');
 const { evictOnWrite } = require('./invalidation/write');
 const { CachedCursor } = require('./cursor');
 const { CachedAggregationCursor } = require('./aggregationCursor');
 
 class CachedCollection {
   /**
-   * @param {Collection}  realCollection - driver Collection instance
+   * @param {Collection}  realCollection
    * @param {string}      dbName
-   * @param {CacheEngine} engine - { store, inflight, generations, config, metrics }
-   * @param {string|null} clientScope - client-level cacheScope
+   * @param {object}      engine - { store, inflight, generations, config, metrics }
+   * @param {string|null} clientScope
    */
   constructor(realCollection, dbName, engine, clientScope = null) {
     this._real = realCollection;
@@ -45,7 +32,6 @@ class CachedCollection {
     this._engine = engine;
     this._clientScope = clientScope;
 
-    // Proxy: any method not explicitly overridden is forwarded to the driver
     return new Proxy(this, {
       get(target, prop, receiver) {
         if (prop in target) return Reflect.get(target, prop, receiver);
@@ -73,57 +59,26 @@ class CachedCollection {
 
   // ── read routing helper ───────────────────────────────────────────────────
 
-  async _read({ op, filter, options, callOptions, driverCall }) {
-    const { store, inflight, generations, config, metrics } = this._engine;
-
-    const bypass = callOptions.cache === false;
-    const session = options && options.session;
+  _read({ op, filter, options, callOptions, driverCall }) {
     const scope = callOptions.cacheScope ?? this._clientScope;
-
-    if (bypass || !config.enabled || session) {
-      if (metrics && bypass) metrics.bypass();
-      return driverCall();
-    }
-
-    const { key } = buildKey({
-      db: this._dbName,
-      collection: this._collName,
-      op,
-      filter,
-      options,
-      scope,
+    return executeCachedRead({
+      engine: this._engine,
+      collKey: this._collKey,
+      collName: this._collName,
+      keyParams: {
+        db: this._dbName,
+        collection: this._collName,
+        op,
+        filter,
+        options,
+        scope,
+      },
+      callOptions: {
+        ...callOptions,
+        session: options && options.session,
+      },
+      driverCall,
     });
-
-    const ttlMs = callOptions.cacheTtlMs ?? config.defaultTtlMs;
-    const shouldClone = callOptions.clone !== false && config.clone !== false;
-
-    const timer = metrics ? metrics.startTimer() : null;
-    const cached = store.get(key);
-    if (cached) {
-      if (metrics) {
-        metrics.hit(this._collName);
-        timer.end('hit');
-      }
-      return shouldClone ? deepClone(cached.value) : cached.value;
-    }
-
-    if (metrics) metrics.miss(this._collName);
-
-    const genBefore = generations.get(this._collKey);
-
-    const result = await inflight.dedupe(key, driverCall, metrics);
-
-    if (timer) timer.end('miss');
-
-    const genAfter = generations.get(this._collKey);
-    if (genBefore === genAfter) {
-      store.set(key, shouldClone ? deepClone(result) : result, {
-        ttlMs,
-        collection: this._collKey,
-      });
-    }
-
-    return shouldClone ? deepClone(result) : result;
   }
 
   // ── write routing helper ──────────────────────────────────────────────────
@@ -208,6 +163,9 @@ class CachedCollection {
       batchSize: driverOptions.batchSize ?? null,
       maxTimeMS: driverOptions.maxTimeMS ?? null,
       comment: driverOptions.comment ?? null,
+      allowDiskUse: driverOptions.allowDiskUse ?? null,
+      readPreference: driverOptions.readPreference ?? null,
+      let: driverOptions.let ?? null,
     };
 
     return new CachedCursor({
@@ -216,7 +174,10 @@ class CachedCollection {
       engine: this._engine,
       collKey: this._collKey,
       scope,
-      callOptions,
+      callOptions: {
+        ...callOptions,
+        session: driverOptions && driverOptions.session,
+      },
     });
   }
 
@@ -235,7 +196,10 @@ class CachedCollection {
       dbName: this._dbName,
       collName: this._collName,
       scope,
-      callOptions,
+      callOptions: {
+        ...callOptions,
+        session: driverOptions && driverOptions.session,
+      },
     });
   }
 
@@ -253,14 +217,22 @@ class CachedCollection {
   findOneAndDelete(...args) { return this._write('findOneAndDelete', args); }
   bulkWrite(...args) { return this._write('bulkWrite', args); }
 
-  // ── schema mutating ───────────────────────────────────────────────────────
+  // ── schema mutations ──────────────────────────────────────────────────────
 
   createIndex(...args) { return this._write('createIndex', args); }
   createIndexes(...args) { return this._write('createIndexes', args); }
   dropIndex(...args) { return this._write('dropIndex', args); }
   dropIndexes(...args) { return this._write('dropIndexes', args); }
   drop(...args) { return this._write('drop', args); }
-  rename(...args) { return this._write('rename', args); }
+
+  async rename(newName, options) {
+    const result = await this._real.rename(newName, options);
+    const { store, generations, metrics } = this._engine;
+    evictOnWrite(store, generations, this._collKey, metrics);
+    evictOnWrite(store, generations, `${this._dbName}.${newName}`, metrics);
+    return result;
+  }
+
   createSearchIndex(...args) { return this._write('createSearchIndex', args); }
   createSearchIndexes(...args) { return this._write('createSearchIndexes', args); }
   updateSearchIndex(...args) { return this._write('updateSearchIndex', args); }
@@ -300,4 +272,4 @@ function isOnlyCacheOptions(obj) {
   return keys.every(k => cacheKeys.has(k));
 }
 
-module.exports = { CachedCollection };
+module.exports = { CachedCollection, extractCallOptions, isOnlyCacheOptions };

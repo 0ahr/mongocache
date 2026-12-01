@@ -194,9 +194,9 @@ Writes always run synchronously against MongoDB first. **Only after MongoDB conf
 
 ### 4.5 Schema & Index Operations
 Schema-mutating methods pass through to MongoDB and evict the collection's cache:
-- `createIndex()`, `createIndexes()`, `dropIndex()`, `dropIndexes()`
-- `drop()`, `rename()`
-- `createSearchIndex()`, `updateSearchIndex()`, `dropSearchIndex()`
+- Collection-level: `col.createIndex()`, `col.createIndexes()`, `col.dropIndex()`, `col.dropIndexes()`, `col.drop()`, `col.rename()`
+- Database-level: `db.dropCollection()`, `db.renameCollection()`, `db.dropDatabase()`
+- Atlas Search indexes: `col.createSearchIndex()`, `col.updateSearchIndex()`, `col.dropSearchIndex()`
 
 Read-only index inspections (`listIndexes()`, `indexes()`, `indexExists()`, `indexInformation()`) pass through without eviction.
 
@@ -272,7 +272,10 @@ Consider this race condition:
 - **BSON Type Preservation:** Serialized using Extended JSON (EJSON). A filter `{ id: 5 }` (number) and `{ id: "5" }` (string) produce distinct cache keys. BSON `ObjectId`, `Date`, `Decimal128`, `Long`, and `RegExp` instances are fully preserved.
 - **SHA-256 Hashing:** Canonical representations are hashed into a fixed-length 64-character hex key for $O(1)$ map lookups.
 
-### 6.4 LRU & Memory Budgets
+### 6.4 Inverted Collection Index & O(K) Invalidation
+Instead of linearly scanning all cache entries on every write ($O(N)$ overhead), `Store` maintains an inverted index mapping each collection key to its set of active cache keys (`Map<collKey, Set<key>>`). Write-triggered eviction executes in $O(K)$ time (where $K$ is the number of keys belonging to the written collection), leaving other collections untouched without iteration.
+
+### 6.5 LRU & Memory Budgets
 Entries are stored in a JavaScript `Map` maintaining access order. When `maxEntries` or `maxMemoryMb` is reached, least recently used items are evicted first.
 
 ---

@@ -80,6 +80,35 @@ describe('security - cache bypass', () => {
       await cleanup();
     }
   });
+
+  it('session option bypasses cache on findOne and find().toArray()', async () => {
+    const { client, db, cleanup } = await createCachedClient({ defaultTtlMs: 60_000 });
+    try {
+      const col = db.collection('sec_session');
+      await col.insertOne({ key: 's', val: 1 });
+
+      // Warm cache without session
+      await col.findOne({ key: 's' });
+      await col.find({ key: 's' }).toArray();
+
+      // Update directly via driver bypassing mongocache write eviction
+      await col.updateOne({ key: 's' }, { $set: { val: 2 } }, { cache: false });
+
+      const session = client.startSession();
+      try {
+        // Read with session should bypass cache and fetch latest value
+        const res = await col.findOne({ key: 's' }, { session });
+        assert.equal(res.val, 2, 'findOne with session must bypass cache');
+
+        const resList = await col.find({ key: 's' }, { session }).toArray();
+        assert.equal(resList[0].val, 2, 'find().toArray() with session must bypass cache');
+      } finally {
+        await session.endSession();
+      }
+    } finally {
+      await cleanup();
+    }
+  });
 });
 
 describe('security - configuration validation', () => {
