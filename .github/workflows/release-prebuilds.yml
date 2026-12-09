@@ -53,7 +53,7 @@ jobs:
         run: |
           node -e "require('fs').rmSync('build', { recursive: true, force: true })"
           node scripts/build-native.js --install
-          npm test
+          npm test -- --test-concurrency=1
 
       - name: Upload prebuild binary
         uses: actions/upload-artifact@v4

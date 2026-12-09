@@ -37,4 +37,4 @@ jobs:
         run: npm run build:native
 
       - name: Run full test suite
-        run: npm test
+        run: npm test -- --test-concurrency=1
