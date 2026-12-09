@@ -47,7 +47,6 @@ async function createCachedClient(cacheOpts = {}) {
   const client = new CachedClient(uri, {
     cache: {
       defaultTtlMs: 5_000,
-      maxEntries: 1_000,
       maxMemoryMb: 32,
       metrics: true,
       ...cacheOpts,

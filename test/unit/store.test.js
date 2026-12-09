@@ -8,12 +8,16 @@
 
 const { describe, it, before } = require('node:test');
 const assert = require('node:assert/strict');
-const { Store, estimateSize } = require('../../src/engine/store');
+const { Store, estimateSize } = require('../../src/engine');
 
 function makeStore(opts = {}) {
   return new Store({
-    maxEntries: opts.maxEntries ?? 100,
     maxMemoryBytes: opts.maxMemoryBytes ?? 10 * 1024 * 1024,
+    compression: opts.compression ?? 'none',
+    compressMinBytes: opts.compressMinBytes ?? 512,
+    storage: opts.storage ?? 'memory',
+    diskPath: opts.diskPath ?? null,
+    maxDiskBytes: opts.maxDiskBytes ?? 10 * 1024 * 1024,
     metrics: null,
   });
 }
@@ -36,8 +40,9 @@ describe('store - TTL', () => {
 });
 
 describe('store - LRU eviction', () => {
-  it('evicts least recently used when maxEntries is exceeded', () => {
-    const store = makeStore({ maxEntries: 3 });
+  it('evicts least recently used when maxMemoryBytes is exceeded', () => {
+    // 224B entry overhead + 5B int32 = 229B per entry -> 700B fits 3 entries
+    const store = makeStore({ maxMemoryBytes: 700 });
     store.set('a', 1, { ttlMs: 60_000, collection: 'db.col' });
     store.set('b', 2, { ttlMs: 60_000, collection: 'db.col' });
     store.set('c', 3, { ttlMs: 60_000, collection: 'db.col' });
@@ -52,7 +57,7 @@ describe('store - LRU eviction', () => {
   });
 
   it('reports correct entry count', () => {
-    const store = makeStore({ maxEntries: 5 });
+    const store = makeStore({ maxMemoryBytes: 1024 * 1024 });
     for (let i = 0; i < 5; i++) {
       store.set(`k${i}`, i, { ttlMs: 60_000, collection: 'db.col' });
     }

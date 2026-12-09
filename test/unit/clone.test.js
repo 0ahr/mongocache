@@ -9,7 +9,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { ObjectId, Long, Decimal128, Binary, Timestamp } = require('mongodb');
-const { deepClone } = require('../../src/clone');
+const { deepClone } = require('../../src/engine');
 
 describe('deepClone', () => {
   it('clones a plain object', () => {

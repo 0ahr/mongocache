@@ -6,7 +6,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { Generations } = require('../../src/engine/generations');
+const { Generations } = require('../../src/engine');
 
 describe('Generations', () => {
   it('returns 0 for unknown collection', () => {

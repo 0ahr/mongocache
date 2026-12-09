@@ -13,7 +13,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { ObjectId } = require('mongodb');
-const { buildKey, canonicalize } = require('../../src/keys');
+const { buildKey, canonicalize } = require('../../src/engine');
 
 describe('keys - canonicalize', () => {
   it('sorts object keys so property order does not matter', () => {

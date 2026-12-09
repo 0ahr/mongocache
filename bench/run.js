@@ -95,7 +95,6 @@ async function main() {
   const cachedClient = new CachedClient(uri, {
     cache: {
       defaultTtlMs: 60_000,
-      maxEntries: 10_000,
       maxMemoryMb: 128,
     },
   });

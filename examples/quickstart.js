@@ -13,7 +13,6 @@ async function main() {
   const uri = process.env.MONGO_URI || 'mongodb://localhost:27017';
   const client = new MongoClient(uri, {
     cache: {
-      maxEntries: 10_000,
       defaultTtlMs: 30_000, // 30 seconds
       maxMemoryMb: 128,
     },

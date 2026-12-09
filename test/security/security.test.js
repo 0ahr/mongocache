@@ -11,7 +11,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo, stopMongo, createCachedClient } = require('../helpers/mongo');
-const { resolveConfig } = require('../../src/config');
+const { resolveConfig } = require('../../src/engine');
 
 before(async () => { await startMongo(); });
 after(async () => { await stopMongo(); });
@@ -47,7 +47,7 @@ describe('security - user scope isolation', () => {
   });
 
   it('different scopes produce different cache keys for the same filter', () => {
-    const { buildKey } = require('../../src/keys');
+    const { buildKey } = require('../../src/engine');
     const base = { db: 'test', collection: 'docs', op: 'findOne', filter: { status: 'active' } };
 
     const k1 = buildKey({ ...base, scope: 'userA' });
@@ -123,9 +123,9 @@ describe('security - configuration validation', () => {
     }
   });
 
-  it('throws on non-positive maxEntries', () => {
-    assert.throws(() => resolveConfig({ maxEntries: 0 }), /positive integer/i);
-    assert.throws(() => resolveConfig({ maxEntries: -10 }), /positive integer/i);
+  it('throws on non-positive maxMemoryMb in memory mode', () => {
+    assert.throws(() => resolveConfig({ maxMemoryMb: 0 }), /positive integer/i);
+    assert.throws(() => resolveConfig({ maxMemoryMb: -10 }), /positive integer/i);
   });
 
   it('throws on non-positive defaultTtlMs', () => {
@@ -133,9 +133,11 @@ describe('security - configuration validation', () => {
   });
 
   it('accepts valid configuration', () => {
-    const cfg = resolveConfig({ defaultTtlMs: 1000, maxEntries: 500, maxMemoryMb: 64, enabled: false });
+    const cfg = resolveConfig({ defaultTtlMs: 1000, maxMemoryMb: 64, compression: 'zstd', storage: 'hybrid', enabled: false });
     assert.equal(cfg.defaultTtlMs, 1000);
-    assert.equal(cfg.maxEntries, 500);
+    assert.equal(cfg.maxMemoryMb, 64);
+    assert.equal(cfg.compression, 'zstd');
+    assert.equal(cfg.storage, 'hybrid');
     assert.equal(cfg.enabled, false);
   });
 });

@@ -6,7 +6,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { InFlight } = require('../../src/engine/inflight');
+const { InFlight } = require('../../src/engine');
 
 describe('InFlight - deduplication', () => {
   it('calls queryFn only once for concurrent misses', async () => {

@@ -12,7 +12,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo, stopMongo, createCachedClient } = require('../helpers/mongo');
-const { InFlight } = require('../../src/engine/inflight');
+const { InFlight } = require('../../src/engine');
 
 before(async () => { await startMongo(); });
 after(async () => { await stopMongo(); });
@@ -140,13 +140,9 @@ describe('concurrency - integration reads/writes', () => {
   });
 
   it('post-write reader does not join stale pre-write in-flight query', async () => {
-    const { executeCachedRead } = require('../../src/reader');
-    const { Store } = require('../../src/engine/store');
-    const { InFlight } = require('../../src/engine/inflight');
-    const { Generations } = require('../../src/engine/generations');
-    const { evictOnWrite } = require('../../src/invalidation/write');
+    const { executeCachedRead, Store, InFlight, Generations, evictOnWrite } = require('../../src/engine');
 
-    const store = new Store({ maxEntries: 100, maxMemoryBytes: 1024 * 1024 });
+    const store = new Store({ maxMemoryBytes: 1024 * 1024 });
     const inflight = new InFlight();
     const generations = new Generations();
     const engine = {

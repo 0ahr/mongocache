@@ -6,7 +6,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { classify } = require('../../src/router');
+const { classify } = require('../../src/engine');
 
 describe('router - classify', () => {
   it('classifies cacheable reads', () => {
