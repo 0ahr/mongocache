@@ -21,7 +21,7 @@ jobs:
             os: ubuntu-latest
             test_native: true
           - target: win32-x64
-            os: windows-latest
+            os: windows-2022
             test_native: true
           - target: darwin-arm64
             os: macos-14
