@@ -10,7 +10,7 @@
     "install": "node scripts/build-native.js --install",
     "build:native": "node scripts/build-native.js",
     "prebuild": "node scripts/build-native.js --prebuild",
-    "test": "node --test test/**/*.js test/**/**/*.js",
+    "test": "node --test",
     "test:unit": "node --test test/unit/**/*.js",
     "test:parity": "node --test test/parity/**/*.js",
     "test:invalidation": "node --test test/invalidation/**/*.js",
