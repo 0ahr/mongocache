@@ -8,7 +8,7 @@
 
 <br />
 
-![Node](https://img.shields.io/badge/node-%E2%89%A518-339933?style=flat-square&logo=nodedotjs&logoColor=white)
+![Node](https://img.shields.io/badge/node-%E2%89%A522-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![Engine](https://img.shields.io/badge/engine-C%2B%2B20%20N--API-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![Compression](https://img.shields.io/badge/compression-LZ4%20%2B%20Zstd-7B61FF?style=flat-square)
 ![Tests](https://img.shields.io/badge/tests-134%20passing-2EA44F?style=flat-square&logo=checkmarx&logoColor=white)
@@ -25,7 +25,7 @@
 
 Your MongoDB is across the internet. Every `findOne` pays 20–150 ms just to get there and back, even when the answer hasn't changed in an hour.
 
-**mongocache** wraps the official `mongodb` v6 driver with a cache engine written in C++20. You swap one import. Reads that hit the cache come back in microseconds, and writes through the same client invalidate exactly what they should. No Redis, no wrapper functions, no key naming scheme to maintain.
+**mongocache** wraps the official `mongodb` v7 driver with a cache engine written in C++20. You swap one import. Reads that hit the cache come back in microseconds, and writes through the same client invalidate exactly what they should. No Redis, no wrapper functions, no key naming scheme to maintain.
 
 ```diff
 - const { MongoClient } = require('mongodb');

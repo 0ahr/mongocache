@@ -1,6 +1,6 @@
 {
   "name": "mongocache-js",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Drop-in caching layer for the official MongoDB Node.js driver",
   "main": "src/index.js",
   "exports": {
@@ -28,12 +28,12 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "mongodb": "^6.0.0"
+    "mongodb": "^7.10.0"
   },
   "devDependencies": {
-    "mongodb-memory-server": "^10.0.0"
+    "mongodb-memory-server": "^12.0.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   }
 }
