@@ -24,10 +24,10 @@ jobs:
             os: windows-2022
             test_native: true
           - target: darwin-arm64
-            os: macos-14
+            os: macos-15
             test_native: true
           - target: darwin-x64
-            os: macos-14
+            os: macos-15
             target_arch: x64
             test_native: false
 
